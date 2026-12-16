@@ -1,0 +1,8 @@
+.build/
+build/
+dist/
+design/
+.DS_Store
+.swiftpm/
+probe-log.txt
+*.log

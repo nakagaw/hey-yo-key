@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>com.heyyo.heyyokey</string>
+    <key>CFBundleName</key><string>Hey Yo Key</string>
+    <key>CFBundleDisplayName</key><string>Hey Yo Key</string>
+    <key>CFBundleExecutable</key><string>HeyYoKey</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>もう一方のMacとキーボードの接続先を知らせ合うために、同じネットワーク内のMacを探します。</string>
+    <key>NSBonjourServices</key>
+    <array><string>_heyyokey._tcp</string></array>
+</dict>
+</plist>
