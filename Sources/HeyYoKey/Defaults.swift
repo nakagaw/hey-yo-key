@@ -18,10 +18,20 @@ enum Defaults {
         get { let v = d.double(forKey: "idleSeconds"); return v > 0 ? v : 15 }
         set { d.set(newValue, forKey: "idleSeconds") }
     }
-    /// もう一方のMacと同じネットワークで知らせ合うか。通信は暗号化していないので標準はオフ
+    /// もう一方のMacと同じネットワークで知らせ合うか。ペアリングするまでは通信しない
     static var peerLink: Bool { get { bool("peerLink", false) } set { d.set(newValue, forKey: "peerLink") } }
+    /// 相手を探してよいネットワークの照合値 (NetworkWatcher.fingerprints)
+    static var knownNetworks: Set<String> {
+        get { Set(d.stringArray(forKey: "knownNetworks") ?? []) }
+        set { d.set(newValue.sorted(), forKey: "knownNetworks") }
+    }
     static var sound: Bool { get { bool("sound", true) } set { d.set(newValue, forKey: "sound") } }
-    static var popOnTyping: Bool { get { bool("popOnTyping", true) } set { d.set(newValue, forKey: "popOnTyping") } }
+    /// 「ヘイヨー」の音量 (0〜1)。0 なら鳴らさない
+    static var heyYoVolume: Double {
+        get { (d.object(forKey: "heyYoVolume") as? Double).map { min(max($0, 0), 1) } ?? 1 }
+        set { d.set(newValue, forKey: "heyYoVolume") }
+    }
+    static var popOnTyping: Bool { get { bool("popOnTyping", false) } set { d.set(newValue, forKey: "popOnTyping") } }
     static var mouseWarning: Bool { get { bool("mouseWarning", true) } set { d.set(newValue, forKey: "mouseWarning") } }
     static var guardMode: Bool { get { bool("guardMode", false) } set { d.set(newValue, forKey: "guardMode") } }
 

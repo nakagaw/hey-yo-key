@@ -13,8 +13,8 @@ This is an unofficial app. It is not affiliated with or endorsed by NuPhy.
 ## What it does
 
 - **A keycap in the menu bar.** Mint means the keyboard is on this Mac. Salmon means it has switched away. An outline means it is not connected, or the app does not know yet.
-- **YOSHIO pops out of the keycap** when you start typing after a pause (15 seconds by default), when the keyboard switches away, and when it comes back.
-- **A "hey yo"** plays when the keyboard comes back. You can turn sounds off in the menu.
+- **YOSHIO pops out of the keycap** when the keyboard switches away and when it comes back. Turn on 「打ち始めに YOSHIO を出す」 in the menu to also see it when you start typing after a pause (15 seconds by default).
+- **A "hey yo"** plays when the keyboard comes back. You can set its volume in the menu.
 - **A bigger warning** when you return to this Mac's mouse or trackpad after 5 seconds or more while the keyboard is on the other Mac.
 
 You can change the typing pause (5 to 60 seconds) under 「YOSHIO を出す間隔」 in the menu. It does not affect the warning.
@@ -57,19 +57,56 @@ The app is not notarized by Apple, so macOS blocks it the first time:
 
 The app needs **Input Monitoring** to see which keyboard a key press came from. Turn on **Hey Yo Key** in **System Settings > Privacy & Security > Input Monitoring**. If the keycap does not turn mint when you type, quit the app and open it again.
 
-After installing a new version, you may need to remove the app from that list and add it again.
+## Troubleshooting
+
+**The app does not open**
+Click **Done** on the warning, then click **Open Anyway** near the bottom of **System Settings > Privacy & Security**. If the button is not there, you can run this in Terminal instead. Use it only for the app you downloaded from this repository's Releases.
+
+```bash
+xattr -dr com.apple.quarantine /Applications/HeyYoKey.app
+```
+
+**Nothing happens when you type, or it stopped working after an update**
+Remove Hey Yo Key from the **Input Monitoring** list, add it again, turn it on, and reopen the app. The switch can look on even when the permission belongs to the old version.
+
+**Input Monitoring is on, but the keycap color does not change**
+Open 「見つかったキーボード」 (keyboards found) in the menu and check that your keyboard has a check mark. If not, choose 「キーボードを登録」 (register keyboard) and press one key on it.
+
+**The two Macs do not link**
+
+- Check that both Macs are on the same network and the app is running on both. Guest and office Wi-Fi may block traffic between devices.
+- Turn on Hey Yo Key in **System Settings > Privacy & Security > Local Network**.
+- Use the same version on both. 1.1.0 does not link with 1.0.0.
+- If the menu says 「覚えていないネットワークなので休み中」 (paused on an unknown network), choose 「このネットワークでも知らせ合う」. You also need this after replacing your router.
+- If it still fails, unpair both Macs and pair again with a new code.
+
+**macOS asks about the keychain after an update**
+The app is reading its pairing key. Choose **Always Allow** and it should not ask again until the next update. If you would rather not, deny it and pair again.
 
 ## Privacy
 
 - The app checks which keyboard sent a key press and when. It does not record, save, or send which keys you type.
-- It stores only its settings, in macOS user defaults.
-- It makes no network connections by default.
+- It stores its settings in macOS user defaults and the pairing key in your login keychain.
+- It tells networks apart by the router's IP and MAC address, and saves only a keyed hash of them. It does not use Wi-Fi names or your location.
+- It makes no network connections until you pair two Macs.
 
-### Linking two Macs (optional, off by default)
+### Linking two Macs (optional)
 
-If you run the app on both Macs, you can turn on 「もう一方のMacと知らせ合う」 in the menu. The Macs then find each other on the local network with Bonjour and tell each other when a key is pressed or the mouse moves, along with the Mac's name and whether the keyboard is connected to it. Key contents are never sent.
+If you run the app on both Macs, you can pair them so they tell each other when a key is pressed or the mouse moves. If you start typing into the wrong Mac, the one you are looking at warns you.
 
-**This link is not encrypted, and the app does not verify the other side.** Use it only on a network you trust.
+1. On one Mac, choose 「もう一方のMacとペアリング…」 (pair) in the menu, then 「コードを作る」 (create a code).
+2. On the other Mac, choose 「コードを入力」 (enter a code) and type the same code.
+
+Once the two Macs link, the app remembers that network. **From then on it looks for the other Mac only on networks it remembers.** Anywhere else, such as an office or a cafe, it pauses by itself and sends nothing.
+
+- To use it somewhere new, choose 「このネットワークでも知らせ合う」 (link on this network too) in the menu while you are there.
+- On a remembered network, if the other Mac does not turn up within 10 minutes, the app stops advertising itself and waits. It links automatically when the other Mac comes back.
+
+The Macs send: that a key was pressed, whether it was the start of typing, whether input was blocked, that the mouse moved, whether the keyboard is connected, and the Mac's name. Key contents are never sent.
+
+- **Only Macs with the same code can link.** Connections with a different code, and replayed traffic, are dropped.
+- **Traffic is encrypted** with keys that change on every connection (X25519, HKDF-SHA256, ChaCha20-Poly1305). The protocol is custom and has not been independently reviewed.
+- **What others on the network can see, only on remembered networks and where you are pairing:** while a Mac is looking for its partner, they can see that a Mac is running Hey Yo Key, a random ID that changes each time, and that Mac's host name. This stops once the two Macs link, or after 10 minutes. While waiting, only the lookup requests are visible. While linked, they can see that the two Macs are communicating, and when.
 
 With the link on, you can also turn on 「誤爆ガード」. It blocks the first keys you type on this Mac while you are using the mouse on the other one. It needs **Accessibility** permission.
 
@@ -86,6 +123,7 @@ open build/HeyYoKey.app
 
 - `scripts/build-app.sh` builds a universal app. It signs ad hoc, or with `CODESIGN_IDENTITY` if you set it.
 - `scripts/make-release.sh` writes the release zip to `dist/`, always signed ad hoc.
+- `swift test` runs the tests. Set `HEYYO_NET_TEST=1` to include the ones that use the local network and the keychain.
 - `scripts/make-icon.sh` redraws the app icon.
 - `tools/make-sound.py` regenerates the "hey yo" sound. It is synthesized in code, with no recordings or samples.
 

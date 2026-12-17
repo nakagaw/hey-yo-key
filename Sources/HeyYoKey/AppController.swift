@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import ServiceManagement
 
 /// アプリ本体。状態を持って、メニューバー表示・警告表示・もう一方のMacとの連絡をまとめる。
@@ -37,6 +38,16 @@ final class AppController: NSObject, NSMenuDelegate {
     private var lastSentKey = Date.distantPast
     private var lastLink: Link = .unknown
     private var lastPeerCount = 0
+    /// もう一方のMacとペアリング済みか (鍵がキーチェーンにある)
+    private var paired = PairingStore.exists
+    private var keyUnreadable = false
+    private var peerGen = 0
+    private var peerKey: SymmetricKey?
+    private let network = NetworkWatcher()
+    private var policy = NetworkPolicy(known: Defaults.knownNetworks)
+    private var networkDecision = NetworkPolicy.Decision.undetermined
+    /// いま知らせ合いを動かしているネットワーク
+    private var activeNetwork: Set<String>?
     private var ticks = 0
     /// 戻ってきたときの「ヘイヨー」
     private let heyYo = Bundle.main.url(forResource: "heyyo", withExtension: "wav", subdirectory: "sounds")
@@ -64,7 +75,17 @@ final class AppController: NSObject, NSMenuDelegate {
             self?.refresh()
         }
         peer.onMessage = { [weak self] msg in self?.peerMessage(msg) }
-        peer.onPeersChanged = { [weak self] in self?.refresh() }
+        peer.onPeersChanged = { [weak self] in
+            self?.rememberNetworkIfLinked()
+            self?.refresh()
+        }
+        network.onChange = { [weak self] in self?.applyNetwork() }
+        network.start()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.peer.searchAgain() }
+        }
         keyGuard.shouldBlock = { [weak self] in self?.userIsLookingAtPeer() ?? false }
         keyGuard.onBlocked = { [weak self] in self?.blockedNotice() }
 
@@ -72,14 +93,26 @@ final class AppController: NSObject, NSMenuDelegate {
             KeyboardMonitor.requestInputMonitoringPermission()
         }
         kb.start()
-        if Defaults.peerLink { peer.start() }
-        if Defaults.peerLink && Defaults.guardMode { setGuard(true) }
+        if linkOn {
+            startPeer()
+            if Defaults.guardMode { setGuard(true) }
+        } else if Defaults.peerLink {
+            // 1.0.0 で知らせ合いをオンにしていた人。ペアリングするまでは通信しない
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.paired else { return }
+                    self.show(.note, text: "もう一方のMacと使うには、メニューからペアリングしてね")
+                }
+            }
+        }
 
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         refresh()
     }
+
+    private var linkOn: Bool { paired && Defaults.peerLink }
 
     // MARK: - 判定
 
@@ -231,7 +264,7 @@ final class AppController: NSObject, NSMenuDelegate {
             let granted = KeyboardMonitor.hasInputMonitoringPermission
             if granted && !hadInputPermission { kb.reopen() } else if !kb.isOpen { kb.open() }
             hadInputPermission = granted
-            if Defaults.peerLink && Defaults.guardMode && !keyGuard.isRunning && KeyGuard.hasAccessibilityPermission {
+            if linkOn && Defaults.guardMode && !keyGuard.isRunning && KeyGuard.hasAccessibilityPermission {
                 keyGuard.setEnabled(true)
             }
             refresh()
@@ -248,7 +281,7 @@ final class AppController: NSObject, NSMenuDelegate {
             let reconnected = lastLink == .absent && btConnectedAt != nil && localClaimAt == btConnectedAt
             if settled && now == .here && (lastLink == .elsewhere || reconnected) {
                 show(.back)
-                if Defaults.sound { heyYo?.play() }
+                playHeyYo()
             } else if settled && now == .elsewhere && lastLink == .here {
                 show(.away)
             }
@@ -312,11 +345,9 @@ final class AppController: NSObject, NSMenuDelegate {
         case .unknown: "まだ分からない (キーを1つ押すと分かるよ)"
         }
         menu.addItem(info(statusText))
-        if Defaults.peerLink {
+        if linkOn {
             menu.addItem(info("このMac: \(Defaults.macName)"))
-            menu.addItem(info(peer.connectedCount > 0
-                ? "相手: \(otherName) と連絡できてる"
-                : "相手: まだ見つからない (同じネットワークで起動してね)"))
+            menu.addItem(info(peerStatus))
         }
         if !kb.isOpen || !KeyboardMonitor.hasInputMonitoringPermission {
             menu.addItem(ClosureMenuItem("⚠ 入力監視の権限が必要。ここから設定を開く") {
@@ -361,10 +392,27 @@ final class AppController: NSObject, NSMenuDelegate {
         menu.addItem(ClosureMenuItem("見てる画面に「向こうに入ってるよ」を出す", checked: Defaults.mouseWarning) {
             Defaults.mouseWarning.toggle()
         })
-        menu.addItem(ClosureMenuItem("もう一方のMacと知らせ合う (両方で起動。暗号化なし)", checked: Defaults.peerLink) { [weak self] in
-            self?.setPeerLink(!Defaults.peerLink)
+        menu.addItem(heyYoVolumeItem())
+        if paired {
+            menu.addItem(ClosureMenuItem("もう一方のMacと知らせ合う", checked: Defaults.peerLink) { [weak self] in
+                self?.setPeerLink(!Defaults.peerLink)
+            })
+        }
+        if linkOn {
+            if networkDecision == .unknownNetwork {
+                menu.addItem(ClosureMenuItem("このネットワークでも知らせ合う") { [weak self] in self?.useThisNetwork() })
+            } else if networkDecision == .allowed, peer.isWaiting {
+                menu.addItem(ClosureMenuItem("もう一度探す") { [weak self] in self?.peer.searchAgain() })
+            }
+            if !policy.known.isEmpty {
+                menu.addItem(ClosureMenuItem("覚えたネットワークを消す") { [weak self] in self?.forgetNetworks() })
+            }
+        }
+        menu.addItem(ClosureMenuItem(paired ? "ペアリングを解除…" : "もう一方のMacとペアリング…") { [weak self] in
+            guard let self else { return }
+            if self.paired { self.unpair() } else { self.pair() }
         })
-        if Defaults.peerLink {
+        if linkOn {
             // 向こうのマウスの動きを手がかりにするので、知らせ合っているときだけ使える
             menu.addItem(ClosureMenuItem("誤爆ガード (向こうを見てる時の打ち始めを止める)", checked: Defaults.guardMode) { [weak self] in
                 self?.setGuard(!Defaults.guardMode)
@@ -379,7 +427,7 @@ final class AppController: NSObject, NSMenuDelegate {
         }
         idleItem.submenu = idleMenu
         menu.addItem(idleItem)
-        if Defaults.peerLink {
+        if linkOn {
             menu.addItem(ClosureMenuItem("このMacの名前を変える…") { [weak self] in self?.rename() })
         }
         menu.addItem(ClosureMenuItem("ログイン時に起動", checked: SMAppService.mainApp.status == .enabled) {
@@ -400,7 +448,7 @@ final class AppController: NSObject, NSMenuDelegate {
         })
         testMenu.addItem(ClosureMenuItem("このMacに戻ってきた") { [weak self] in
             self?.show(.back)
-            if Defaults.sound { self?.heyYo?.play() }
+            self?.playHeyYo()
         })
         testMenu.addItem(ClosureMenuItem("もう一方のMacへ切り替えた") { [weak self] in
             self?.show(.away)
@@ -423,18 +471,234 @@ final class AppController: NSObject, NSMenuDelegate {
         return item
     }
 
+    // MARK: - ヘイヨー
+
+    private func playHeyYo() {
+        guard Defaults.sound, Defaults.heyYoVolume > 0, let heyYo else { return }
+        heyYo.stop()
+        heyYo.volume = Float(Defaults.heyYoVolume)
+        heyYo.play()
+    }
+
+    private func heyYoVolumeItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "「ヘイヨー」の音量", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        if !Defaults.sound { sub.addItem(info("「音を鳴らす」がオフなので、いまは鳴らないよ")) }
+        for (title, volume) in [("大", 1.0), ("中", 0.4), ("小", 0.15), ("オフ", 0.0)] {
+            sub.addItem(ClosureMenuItem(title, checked: Defaults.heyYoVolume == volume) { [weak self] in
+                Defaults.heyYoVolume = volume
+                self?.playHeyYo()
+            })
+        }
+        item.submenu = sub
+        return item
+    }
+
+    // MARK: - もう一方のMac
+
     private func setPeerLink(_ on: Bool) {
         Defaults.peerLink = on
         if on {
-            peer.start()
+            startPeer()
             if Defaults.guardMode { setGuard(true) }
         } else {
-            peer.stop()
-            keyGuard.setEnabled(false)
-            peerClaimAt = nil
-            peerMouseAt = nil
-            peerName = nil
+            stopPeer()
         }
+        refresh()
+    }
+
+    private func stopPeer() {
+        peerGen += 1
+        peerKey = nil
+        policy.trial = nil
+        pausePeer()
+        keyGuard.setEnabled(false)
+    }
+
+    private func pausePeer() {
+        activeNetwork = nil
+        peer.stop()
+        // 相手の最後の連絡は残しておく。通信が切れただけで「戻ってきた」と間違えないように
+        if let p = peerClaimAt { leftAt = max(leftAt ?? p, p) }
+        peerClaimAt = nil
+        peerMouseAt = nil
+        peerName = nil
+    }
+
+    // MARK: - ネットワークごとの開始と停止
+
+    private var currentNetwork: Set<String>? {
+        guard let peerKey, let sigs = network.signatures else { return nil }
+        return NetworkWatcher.fingerprints(sigs, key: peerKey)
+    }
+
+    /// 覚えたネットワークにいる間だけ動かす。それ以外では何も出さない
+    private func applyNetwork() {
+        guard linkOn, let peerKey else { return }
+        let current = currentNetwork
+        networkDecision = policy.decide(current)
+        if networkDecision == .allowed {
+            if activeNetwork != current || !peer.isRunning {
+                pausePeer()
+                activeNetwork = current
+                peer.start(key: peerKey)
+            }
+        } else if activeNetwork != nil || peer.isRunning {
+            pausePeer()
+        }
+        refresh()
+    }
+
+    /// 相手とつながれた場所を覚える
+    private func rememberNetworkIfLinked() {
+        guard peer.connectedCount > 0, let activeNetwork, !activeNetwork.isSubset(of: policy.known) else { return }
+        policy.known.formUnion(activeNetwork)
+        policy.trial = nil
+        Defaults.knownNetworks = policy.known
+    }
+
+    private func useThisNetwork() {
+        guard let current = currentNetwork else { return }
+        policy.known.formUnion(current)
+        Defaults.knownNetworks = policy.known
+        applyNetwork()
+    }
+
+    private func forgetNetworks() {
+        policy = NetworkPolicy(known: [])
+        Defaults.knownNetworks = []
+        applyNetwork()
+    }
+
+    /// 保存してある鍵で知らせ合いを始める。ペアリングしていなければ何もしない
+    private func startPeer() {
+        guard paired else { return }
+        peerGen += 1
+        let gen = peerGen
+        // キーチェーンの確認ダイアログが出ると返ってこないので、裏で読む
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let key = PairingStore.load()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.peerGen == gen, Defaults.peerLink else { return }
+                    self.keyUnreadable = key == nil
+                    self.peerKey = key
+                    self.applyNetwork()
+                }
+            }
+        }
+    }
+
+    private var peerStatus: String {
+        if keyUnreadable { return "相手: ペアリングの情報を読めない (解除して、やり直してね)" }
+        guard peerKey != nil else { return "相手: 準備中" }
+        switch networkDecision {
+        case .unknownNetwork: return "相手: 覚えていないネットワークなので休み中"
+        case .undetermined: return "相手: ネットワークを見分けられないので休み中"
+        case .allowed: break
+        }
+        if peer.connectedCount > 0 { return "相手: \(otherName) と連絡できてる" }
+        if peer.sawMismatch { return "相手: コードが違うMacがいる (両方で同じコードにしてね)" }
+        if peer.isWaiting { return "相手: 見つからないので待機中 (現れたら自動でつながるよ)" }
+        return "相手: 探してる (同じネットワークで起動してね)"
+    }
+
+    private func pair() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "もう一方のMacとペアリング"
+        alert.informativeText = "片方のMacでコードを作って、もう片方に同じコードを入力してね。キーを打ったことやマウスが動いたことを、暗号化して2台で知らせ合うよ。"
+        alert.addButton(withTitle: "コードを作る")
+        alert.addButton(withTitle: "コードを入力")
+        alert.addButton(withTitle: "キャンセル")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: createCode()
+        case .alertSecondButtonReturn: enterCode()
+        default: break
+        }
+    }
+
+    private func createCode() {
+        let code = PairingCode.generate()
+        let alert = NSAlert()
+        alert.messageText = "ペアリングのコード"
+        alert.informativeText = "もう一方のMacで「コードを入力」を選んで、このコードを入れてね。閉じたあとは見られないので、先にメモしておいてね。"
+        let label = NSTextField(labelWithString: code)
+        label.font = .monospacedSystemFont(ofSize: 20, weight: .semibold)
+        label.isSelectable = true
+        label.alignment = .center
+        label.frame = NSRect(x: 0, y: 0, width: 280, height: 28)
+        alert.accessoryView = label
+        alert.addButton(withTitle: "このコードにする")
+        alert.addButton(withTitle: "キャンセル")
+        guard alert.runModal() == .alertFirstButtonReturn, let plain = PairingCode.normalize(code) else { return }
+        finishPairing(PairingCode.key(from: plain))
+    }
+
+    private func enterCode() {
+        var typed = ""
+        var message = "もう一方のMacに表示されたコードを入れてね。大文字と小文字は区別しないよ。"
+        while true {
+            let alert = NSAlert()
+            alert.messageText = "コードを入力"
+            alert.informativeText = message
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 26))
+            field.font = .monospacedSystemFont(ofSize: 15, weight: .regular)
+            field.placeholderString = "XXXX-XXXX-XXXX-XXXX"
+            field.stringValue = typed
+            alert.accessoryView = field
+            alert.addButton(withTitle: "ペアリング")
+            alert.addButton(withTitle: "キャンセル")
+            alert.window.initialFirstResponder = field
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            typed = field.stringValue
+            if let plain = PairingCode.normalize(typed) {
+                finishPairing(PairingCode.key(from: plain))
+                return
+            }
+            message = "コードが違うみたい。英数字16文字を、もう一度確かめてね。"
+        }
+    }
+
+    private func finishPairing(_ key: SymmetricKey) {
+        guard PairingStore.save(key) else {
+            paired = PairingStore.exists
+            show(.warning, text: "ペアリングを保存できなかったよ")
+            return
+        }
+        paired = true
+        keyUnreadable = false
+        Defaults.peerLink = true
+        peerGen += 1
+        // 鍵が変わると照合値も変わるので、覚えた場所は作り直す。つながるまでは、この場所だけで探す
+        Defaults.knownNetworks = []
+        pausePeer()
+        peerKey = key
+        policy = NetworkPolicy(known: [], trial: currentNetwork)
+        applyNetwork()
+        if Defaults.guardMode { setGuard(true) }
+        show(.note, text: "もう一方のMacにも同じコードを入れてね")
+        refresh()
+    }
+
+    private func unpair() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "ペアリングを解除する？"
+        alert.informativeText = "2台の知らせ合いが止まるよ。もう一度使うには、新しいコードでペアリングしてね。もう一方のMacでも解除してね。"
+        alert.addButton(withTitle: "解除する")
+        alert.addButton(withTitle: "キャンセル")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard PairingStore.delete() else {
+            show(.warning, text: "ペアリングを解除できなかったよ")
+            return
+        }
+        paired = false
+        keyUnreadable = false
+        Defaults.peerLink = false
+        stopPeer()
+        policy = NetworkPolicy(known: [])
+        Defaults.knownNetworks = []
         refresh()
     }
 

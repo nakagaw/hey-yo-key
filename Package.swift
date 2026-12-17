@@ -13,7 +13,13 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("Network"),
                 .linkedFramework("ServiceManagement"),
+                .linkedFramework("SystemConfiguration"),
             ]
-        )
+        ),
+        .testTarget(
+            name: "HeyYoKeyTests",
+            dependencies: ["HeyYoKey"],
+            path: "Tests/HeyYoKeyTests"
+        ),
     ]
 )
